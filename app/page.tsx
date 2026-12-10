@@ -8,8 +8,19 @@ type Row = Booking & { id: string; event_name?: string; event_type: string; sale
 type Profile = { id: string; name: string | null; role: 'admin'|'sales'|'banquet'|'restaurant'|'viewer' }
 type Activity = { id: number; booking_id: string|null; user_id:string|null; action:string; details:any; at:string }
 
-const NAV = ['Dashboard','Calendar','Venues','Operations','Bookings','Reports','Activity','Settings'] as const
+const NAV = ['Dashboard','Calendar','Venues','Operations','Bookings','New Booking','Reports','Activity','Settings'] as const
 type Nav = typeof NAV[number]
+const MENU: { label: string; view: Nav }[] = [
+  { label: 'Dashboard', view: 'Dashboard' },
+  { label: 'Sales Event Calendar', view: 'Calendar' },
+  { label: 'New Booking', view: 'New Booking' },
+  { label: 'Venue Availability', view: 'Venues' },
+  { label: 'Daily Operations', view: 'Operations' },
+  { label: 'Booking Management', view: 'Bookings' },
+  { label: 'Reports & Analytics', view: 'Reports' },
+  { label: 'Activity Log', view: 'Activity' },
+  { label: 'Settings', view: 'Settings' },
+]
 const statuses = ['tentative','confirmed','seated','completed','cancelled','noshow']
 const fmtTime = (t:string) => t?.slice(0,5) || ''
 const today = () => new Date().toISOString().slice(0,10)
@@ -124,11 +135,29 @@ export default function Home() {
     </section>)
 
   return (
-    <main className="min-h-screen bg-slate-100">
-      <header className="sticky top-0 z-20 border-b bg-white/95 px-4 backdrop-blur"><div className="mx-auto flex max-w-7xl items-center gap-4 py-3"><div className="flex h-9 w-9 items-center justify-center rounded-lg bg-teal-700 font-bold text-white">S</div><div className="mr-auto"><h1 className="font-bold">Sales Event Calendar</h1><p className="text-xs text-slate-500">{profile?.role?.toUpperCase()} workspace</p></div><input type="date" value={date} onChange={e=>setDate(e.target.value)} className="rounded-lg border border-slate-300 px-2 py-2 text-sm"/><button className="text-sm font-semibold text-slate-600" onClick={()=>supabase.auth.signOut()}>Sign out</button></div></header>
-      <nav className="border-b bg-white px-4"><div className="mx-auto flex max-w-7xl gap-1 overflow-x-auto">{NAV.map(n=><button key={n} onClick={()=>setNav(n)} className={`border-b-2 px-3 py-3 text-sm font-semibold ${nav===n?'border-teal-700 text-teal-700':'border-transparent text-slate-500'}`}>{n}</button>)}</div></nav>
-      <div className="mx-auto max-w-7xl p-4">
-        {nav==='Dashboard'&&<div className="space-y-4"><Stats rows={rows}/><div className="grid gap-4 lg:grid-cols-[1.7fr_1fr]"><section className="card"><h2 className="section-title">Upcoming events</h2><BookingList rows={rows.filter(r=>r.event_date>=today()).slice(0,8)} onEdit={edit} onStatus={changeStatus}/></section><section className="card"><h2 className="section-title">Status mix</h2><StatusChart rows={rows}/></section></div></div>}
+    <main className="app-shell">
+      <aside className="sidebar">
+        <div className="brand-mark" aria-label="Sales Event Calendar logo"><span>Yello!</span><span className="brand-spark">✦</span></div>
+        <p className="sidebar-caption">Events &amp; Venues</p>
+        <nav className="sidebar-nav" aria-label="Main navigation">
+          {MENU.map(item=><button key={item.label} onClick={()=>setNav(item.view)} className={`side-nav-item ${nav===item.view?'active':''}`}>{item.label}</button>)}
+        </nav>
+        <div className="sidebar-footer">
+          <span>{profile?.name || profile?.role || 'Staff'}{profile?.role ? `, ${profile.role}` : ''}</span>
+          <button onClick={()=>supabase.auth.signOut()}>Log out</button>
+        </div>
+      </aside>
+      <section className="app-main">
+        <header className="page-toolbar">
+          <h1>{nav==='Dashboard'?'Dashboard':MENU.find(item=>item.view===nav)?.label || nav}</h1>
+          <div className="toolbar-actions">
+            <label className="sr-only" htmlFor="dashboard-date">Selected date</label>
+            <input id="dashboard-date" type="date" value={date} onChange={e=>setDate(e.target.value)} className="top-date"/>
+            <button className="export-button" onClick={exportExcel}>↓ <span>Export</span></button>
+          </div>
+        </header>
+        <div className="page-content">
+        {nav==='Dashboard'&&<AnalyticsDashboard rows={rows} date={date}/>}
         {nav==='Calendar'&&<section className="card"><div className="mb-4 flex items-center justify-between"><h2 className="section-title">Sales calendar</h2><div className="flex rounded-lg bg-slate-100 p-1">{(['Day','Week','Month','Year'] as const).map(v=><button key={v} onClick={()=>setCalendarView(v)} className={`rounded-md px-3 py-1.5 text-sm ${calendarView===v?'bg-white shadow':''}`}>{v}</button>)}</div></div>
           {calendarView==='Month'&&<MonthGrid date={date} cells={monthCells} rows={rows} onDate={setDate}/>} 
           {calendarView==='Day'&&<div className="space-y-2"><h3 className="font-semibold">{date}</h3><BookingList rows={dayRows} onEdit={edit} onStatus={changeStatus}/></div>}
@@ -137,12 +166,71 @@ export default function Home() {
         </section>}
         {nav==='Venues'&&<section className="card"><h2 className="section-title">Venue availability timelines</h2><VenueTimelines date={date} rows={rows}/></section>}
         {nav==='Operations'&&<div className="grid gap-4 lg:grid-cols-[1fr_320px]"><section className="card"><h2 className="section-title">Daily operations — {date}</h2><BookingList rows={dayRows} onEdit={edit} onStatus={changeStatus}/></section><aside>{bookingForm}</aside></div>}
-        {nav==='Bookings'&&<div className="grid gap-4 xl:grid-cols-[280px_1fr]"><aside>{bookingForm}</aside><section className="card"><div className="mb-4 flex flex-wrap gap-2"><h2 className="mr-auto section-title">Booking management</h2><input className="rounded-lg border px-3 py-2 text-sm" placeholder="Search" value={search} onChange={e=>setSearch(e.target.value)}/><select className="rounded-lg border px-3 py-2 text-sm" value={statusFilter} onChange={e=>setStatusFilter(e.target.value)}><option value="all">All statuses</option>{statuses.map(s=><option key={s}>{s}</option>)}</select></div><BookingTable rows={filteredRows} onEdit={edit} onStatus={changeStatus}/></section></div>}
+        {(nav==='Bookings'||nav==='New Booking')&&<div className="grid gap-4 xl:grid-cols-[280px_1fr]"><aside>{bookingForm}</aside><section className="card"><div className="mb-4 flex flex-wrap gap-2"><h2 className="mr-auto section-title">Booking management</h2><input className="rounded-lg border px-3 py-2 text-sm" placeholder="Search" value={search} onChange={e=>setSearch(e.target.value)}/><select className="rounded-lg border px-3 py-2 text-sm" value={statusFilter} onChange={e=>setStatusFilter(e.target.value)}><option value="all">All statuses</option>{statuses.map(s=><option key={s}>{s}</option>)}</select></div><BookingTable rows={filteredRows} onEdit={edit} onStatus={changeStatus}/></section></div>}
         {nav==='Reports'&&<section className="card"><div className="mb-5 flex items-center"><div><h2 className="section-title">Reports</h2><p className="text-sm text-slate-500">Export the current filtered booking set.</p></div><button onClick={exportExcel} className="ml-auto rounded-lg bg-emerald-700 px-4 py-2.5 text-sm font-semibold text-white">Export Excel (.xlsx)</button></div><div className="grid gap-3 sm:grid-cols-3"><ReportCard title="Revenue pipeline" value={`${rows.filter(r=>r.status==='confirmed').reduce((n,r)=>n+r.pax,0)} pax`} note="Confirmed guest count"/><ReportCard title="Tentative" value={rows.filter(r=>r.status==='tentative').length} note="Awaiting confirmation"/><ReportCard title="This month" value={rows.filter(r=>r.event_date.startsWith(today().slice(0,7))).length} note="All booking records"/></div><div className="mt-5"><BookingTable rows={filteredRows} onEdit={edit} onStatus={changeStatus}/></div></section>}
         {nav==='Activity'&&<section className="card"><h2 className="section-title">Activity log</h2><div className="divide-y">{activity.map(a=><div key={a.id} className="py-3 text-sm"><span className="mr-2 rounded bg-slate-100 px-2 py-1 font-bold uppercase text-slate-600">{a.action}</span><span>Booking {a.booking_id?.slice(0,8)}</span><span className="float-right text-slate-500">{new Date(a.at).toLocaleString()}</span></div>)}</div></section>}
         {nav==='Settings'&&<Settings profile={profile} profiles={profiles} onRefresh={loadProfile}/>} 
-      </div>
+        </div>
+      </section>
     </main>)
+}
+
+function AnalyticsDashboard({rows,date}:{rows:Row[];date:string}) {
+  const month=date.slice(0,7), year=date.slice(0,4)
+  const monthRows=rows.filter(r=>r.event_date.startsWith(month))
+  const activeMonth=monthRows.filter(r=>['tentative','confirmed','seated'].includes(r.status))
+  const monthEvents=monthRows.filter(r=>r.status!=='cancelled')
+  const bookedHours=activeMonth.reduce((sum,r)=>{
+    const duration=(toMins(r.end_time)-toMins(r.start_time))/60
+    return sum+duration*r.venues.length
+  },0)
+  const daysInMonth=new Date(+year,+date.slice(5,7),0).getDate()
+  const utilization=Math.round(bookedHours/(VENUES.length*14*daysInMonth)*100)
+  const monthly=Array.from({length:12},(_,i)=>({
+    label:new Date(+year,i,1).toLocaleDateString('en',{month:'short'}),
+    count:rows.filter(r=>r.event_date.startsWith(`${year}-${String(i+1).padStart(2,'0')}`)&&r.status!=='cancelled').length,
+  }))
+  const venues=VENUES.map(venue=>({label:venue,count:activeMonth.filter(r=>r.venues.includes(venue)).length}))
+  const eventTypes=Array.from(new Set(monthEvents.filter(r=>r.kind!=='resto').map(r=>r.event_type)))
+    .map(label=>({label,count:monthEvents.filter(r=>r.kind!=='resto'&&r.event_type===label).length}))
+  return <div className="dashboard-content">
+    <div className="metric-grid">
+      <Metric title="Events this month" value={monthEvents.length}/>
+      <Metric title="Confirmed" value={monthRows.filter(r=>r.status==='confirmed').length}/>
+      <Metric title="Tentative" value={monthRows.filter(r=>r.status==='tentative').length}/>
+      <Metric title="Cancelled" value={monthRows.filter(r=>r.status==='cancelled').length}/>
+      <Metric title="Expected pax" value={activeMonth.reduce((sum,r)=>sum+r.pax,0)}/>
+      <Metric title="Venue utilization" value={`${utilization}%`}/>
+      <Metric title="Restaurant reservations" value={monthRows.filter(r=>r.kind==='resto'&&r.status!=='cancelled').length}/>
+    </div>
+    <p className="chart-note">Utilization = booked venue-hours ÷ (4 venues × 14 hours × days in month).</p>
+    <div className="analytics-grid">
+      <ChartCard title="Events per month"><BarList rows={monthly} max={Math.max(...monthly.map(x=>x.count),1)}/></ChartCard>
+      <ChartCard title="Bookings per venue"><BarList rows={venues} max={Math.max(...venues.map(x=>x.count),1)}/></ChartCard>
+      <ChartCard title="Tentative vs. confirmed"><BarList rows={[
+        {label:'Tentative',count:monthRows.filter(r=>r.status==='tentative').length,color:'green'},
+        {label:'Confirmed',count:monthRows.filter(r=>r.status==='confirmed').length,color:'green'},
+      ]} max={Math.max(monthRows.filter(r=>['tentative','confirmed'].includes(r.status)).length,1)}/></ChartCard>
+      <ChartCard title="Events by type"><BarList rows={eventTypes} max={Math.max(...eventTypes.map(x=>x.count),1)}/></ChartCard>
+    </div>
+  </div>
+}
+
+function Metric({title,value}:{title:string;value:number|string}) {
+  return <div className="metric-card"><strong>{value}</strong><span>{title}</span></div>
+}
+
+function ChartCard({title,children}:{title:string;children:React.ReactNode}) {
+  return <section className="analytics-card"><h2>{title}</h2>{children}</section>
+}
+
+function BarList({rows,max}:{rows:{label:string;count:number;color?:string}[];max:number}) {
+  if(!rows.length)return <p className="chart-empty">No data for this month.</p>
+  return <div className="bar-list">{rows.map(row=><div className="bar-row" key={row.label}>
+    <span className="bar-label" title={row.label}>{row.label}</span>
+    <span className="bar-track"><span className={`bar-fill ${row.color==='green'?'green':''}`} style={{width:`${row.count?Math.max(3,row.count/max*100):0}%`}}/></span>
+    <span className="bar-value">{row.count}</span>
+  </div>)}</div>
 }
 
 function Field({label,children}:{label:string;children:React.ReactNode}){return <label className="text-sm font-semibold text-slate-700"><span className="mb-1 block">{label}</span><div className="field">{children}</div></label>}
