@@ -5,9 +5,9 @@
 2. Open **SQL Editor → New query**, paste all of `supabase/schema.sql`, click **Run**.
 3. Open **Project Settings → API** and copy the **Project URL** and the **anon public key**.
 4. **Authentication → Users → Add user**: create accounts for your staff (email + password).
-5. Make yourself administrator (SQL Editor):
+5. If an account was created before the profile trigger was installed, run the current `supabase/schema.sql` again to backfill its missing profile. Then make yourself administrator (SQL Editor):
    `update profiles set role = 'admin' where id = (select id from auth.users where email = 'you@hotel.com');`
-   Other roles: `sales`, `banquet`, `restaurant`, `viewer` (new users default to viewer).
+   Other roles: `sales`, `banquet`, `restaurant`, `viewer` (new or repaired profiles default to viewer). The app can repair a missing profile for the signed-in user after the updated schema is installed, but it never grants booking permissions automatically.
 6. Optional: **Authentication → Providers → Email** – turn off "Allow new users to sign up" so only invited staff can join.
 
 ## 2. Run it on your computer (needs Node.js 20+)

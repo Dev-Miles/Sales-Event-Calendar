@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useMemo, useState } from 'react'
+import Image from 'next/image'
 import { supabase } from '@/lib/supabase'
 import { VENUES, findWarnings, type Booking } from '@/lib/conflicts'
 
@@ -22,6 +23,12 @@ const MENU: { label: string; view: Nav }[] = [
   { label: 'Settings', view: 'Settings' },
 ]
 const statuses = ['tentative','confirmed','seated','completed','cancelled','noshow']
+const bookingStatusOptions = [
+  { value: 'tentative', label: 'Tentative' },
+  { value: 'confirmed', label: 'Confirmed' },
+  { value: 'cancelled', label: 'Canceled' },
+]
+const statusLabel = (status:string) => status==='noshow'?'No show':status==='cancelled'?'Canceled':status.charAt(0).toUpperCase()+status.slice(1)
 const fmtTime = (t:string) => t?.slice(0,5) || ''
 const today = () => new Date().toISOString().slice(0,10)
 
@@ -30,8 +37,11 @@ export default function Home() {
   const [date,setDate] = useState(today()), [rows,setRows] = useState<Row[]>([]), [activity,setActivity] = useState<Activity[]>([])
   const [msg,setMsg] = useState(''), [nav,setNav] = useState<Nav>('Dashboard'), [calendarView,setCalendarView] = useState<'Day'|'Week'|'Month'|'Year'>('Month')
   const [profile,setProfile] = useState<Profile|null>(null), [profiles,setProfiles] = useState<Profile[]>([])
+  const [profileLoading,setProfileLoading] = useState(true), [profileError,setProfileError] = useState(''), [saving,setSaving] = useState(false)
   const [search,setSearch] = useState(''), [statusFilter,setStatusFilter] = useState('all')
   const [editing,setEditing] = useState<Row|null>(null)
+  const [bookingStatus,setBookingStatus] = useState('tentative')
+  const [paxInput,setPaxInput] = useState('1')
   const blank = { company:'', event_name:'', event_type:'Meeting', sales_in_charge:'', pax:1, start_time:'09:00', end_time:'12:00', venues:[] as string[], kind:'banquet' as 'banquet'|'resto', contact:'', table_no:'', staff:'', special_requests:'', setup:'', remarks:'' }
   const [f,setF] = useState(blank)
 
@@ -47,9 +57,40 @@ export default function Home() {
   }
   const loadProfile = async () => {
     if (!session) return
-    const {data:p} = await supabase.from('profiles').select('*').eq('id',session.user.id).maybeSingle()
-    setProfile(p as Profile|null)
-    if (p?.role === 'admin') { const {data:ps} = await supabase.from('profiles').select('*').order('name'); setProfiles((ps ?? []) as Profile[]) }
+    setProfileLoading(true)
+    setProfileError('')
+    try {
+      const {data:p,error} = await supabase.from('profiles').select('*').eq('id',session.user.id).maybeSingle()
+      if (error) throw error
+      let resolvedProfile=p as Profile|null
+      if (!resolvedProfile) {
+        const {data:repairedProfiles,error:repairError}=await supabase.rpc('ensure_my_profile')
+        if (repairError) {
+          setProfile(null)
+          setProfileError(`Your staff profile is missing. Ask an administrator to apply the updated Supabase schema. ${repairError.message}`)
+          return
+        }
+        const repairedProfile=Array.isArray(repairedProfiles)?repairedProfiles[0]:null
+        resolvedProfile=repairedProfile ? repairedProfile as Profile : null
+      }
+      if (!resolvedProfile) {
+        setProfile(null)
+        setProfileError('Your staff profile could not be created. Ask an administrator to apply the updated Supabase schema.')
+        return
+      }
+      setProfile(resolvedProfile)
+      if (resolvedProfile.role === 'admin') {
+        const {data:ps,error:profilesError} = await supabase.from('profiles').select('*').order('name')
+        if (profilesError) setMsg(`Could not load staff roles: ${profilesError.message}`)
+        else setProfiles((ps ?? []) as Profile[])
+      }
+    } catch (error) {
+      const detail=error instanceof Error ? error.message : 'Please try again.'
+      setProfile(null)
+      setProfileError(`Could not check your booking access. ${detail}`)
+    } finally {
+      setProfileLoading(false)
+    }
   }
   const loadActivity = async () => { const {data} = await supabase.from('activity_log').select('*').order('at',{ascending:false}).limit(100); setActivity((data ?? []) as Activity[]) }
 
@@ -60,30 +101,58 @@ export default function Home() {
     return () => {supabase.removeChannel(ch)}
   }, [session])
 
-  const candidate:Booking = {...f,event_date:date,status:editing?.status ?? 'tentative'}
-  const check = f.venues.length && f.end_time>f.start_time ? findWarnings(candidate,rows) : {blocked:[],warnings:[]}
+  const candidate:Booking = {...f,id:editing?.id,event_date:date,status:bookingStatus}
+  const check = bookingStatus!=='cancelled' && f.venues.length && f.end_time>f.start_time ? findWarnings(candidate,rows) : {blocked:[],warnings:[]}
   const canEdit = (kind:'banquet'|'resto') => profile?.role==='admin' || (profile?.role==='sales' && kind==='banquet') || (profile?.role==='banquet' && kind==='banquet') || (profile?.role==='restaurant' && kind==='resto')
 
   const save = async () => {
-    if (!f.company.trim()) return setMsg('Company or guest name is required.')
-    if (!f.venues.length) return setMsg('Select at least one venue or table area.')
+    setMsg('')
+    if (profileLoading) return setMsg('Checking your booking access. Please try again in a moment.')
+    if (profileError) return setMsg(profileError)
+    if (!profile || !canEdit(f.kind)) {
+      const bookingType=f.kind==='resto'?'restaurant':'banquet'
+      return setMsg(`Your account does not have permission to create ${bookingType} bookings. Ask an administrator to update your role.`)
+    }
+    if (!f.company.trim()) return setMsg(f.kind==='resto'?'Guest name is required.':'Company or guest name is required.')
+    if (!f.venues.length) return setMsg('Please choose at least one venue.')
+    const pax=Number(paxInput)
+    if (!Number.isSafeInteger(pax) || pax<1) return setMsg('Enter a whole number of guests greater than zero.')
+    if (!f.start_time || !f.end_time || f.end_time<=f.start_time) return setMsg('Please choose an end time later than the start time.')
     if (check.blocked.length) return setMsg(check.blocked[0]+' Please select another time or venue.')
-    const payload = {...f,event_date:date,status:editing?.status ?? 'tentative', ...(f.kind==='resto' ? {kind:'resto'} : {kind:'banquet'})}
-    const {error} = editing
-      ? await supabase.from('bookings').update(payload).eq('id',editing.id)
-      : await supabase.from('bookings').insert(payload)
-    if (error) setMsg(error.message)
-    else { setMsg(editing?'Booking updated':'Saved as TENTATIVE'); setEditing(null); setF(blank); load() }
+    const payload = {...f,pax,event_date:date,status:bookingStatus, ...(f.kind==='resto' ? {kind:'resto'} : {kind:'banquet'})}
+    setSaving(true)
+    try {
+      const {error} = editing
+        ? await supabase.from('bookings').update(payload).eq('id',editing.id)
+        : await supabase.from('bookings').insert(payload)
+      if (error) {
+        setMsg(`Could not save booking: ${error.message}`)
+        return
+      }
+      setEditing(null)
+      setF(blank)
+      setPaxInput('1')
+      setBookingStatus('tentative')
+      setMsg(editing?`Booking updated. Status: ${statusLabel(bookingStatus)}.`:`Booking saved as ${statusLabel(bookingStatus)}.`)
+      await load()
+    } catch (error) {
+      const detail=error instanceof Error ? error.message : 'Please check your connection and try again.'
+      setMsg(`Could not save booking: ${detail}`)
+    } finally {
+      setSaving(false)
+    }
   }
   const changeStatus = async (id:string,status:string) => {
     const {error} = await supabase.from('bookings').update({status}).eq('id',id)
     setMsg(error?error.message:`Status changed to ${status.toUpperCase()}`); if(!error) load()
   }
   const remove = async (id:string) => { if(!confirm('Cancel this booking?')) return; changeStatus(id,'cancelled') }
-  const edit = (r:Row) => { setEditing(r); setDate(r.event_date); setF({company:r.company,event_name:r.event_name||'',event_type:r.event_type,sales_in_charge:r.sales_in_charge||'',pax:r.pax,start_time:fmtTime(r.start_time),end_time:fmtTime(r.end_time),venues:r.venues,kind:r.kind,contact:r.contact||'',table_no:r.table_no||'',staff:r.staff||'',special_requests:r.special_requests||'',setup:r.setup||'',remarks:r.remarks||''}); setNav('Bookings') }
+  const edit = (r:Row) => { setEditing(r); setBookingStatus(r.status); setPaxInput(String(r.pax)); setMsg(''); setDate(r.event_date); setF({company:r.company,event_name:r.event_name||'',event_type:r.event_type,sales_in_charge:r.sales_in_charge||'',pax:r.pax,start_time:fmtTime(r.start_time),end_time:fmtTime(r.end_time),venues:r.venues,kind:r.kind,contact:r.contact||'',table_no:r.table_no||'',staff:r.staff||'',special_requests:r.special_requests||'',setup:r.setup||'',remarks:r.remarks||''}); setNav('Bookings') }
+  const startNewBooking = () => { setEditing(null); setF(blank); setPaxInput('1'); setBookingStatus('tentative'); setMsg(''); setNav('New Booking') }
   const login = async () => {const {error}=await supabase.auth.signInWithPassword({email,password}); if(error)setMsg(error.message)}
 
   const dayRows = useMemo(()=>rows.filter(r=>r.event_date===date && r.status!=='cancelled'),[rows,date])
+  const calendarDayRows = useMemo(()=>rows.filter(r=>r.event_date===date),[rows,date])
   const filteredRows = useMemo(()=>rows.filter(r=>(statusFilter==='all'||r.status===statusFilter)&&(search===''||[r.company,r.event_name,r.sales_in_charge,r.venues.join(' ')].join(' ').toLowerCase().includes(search.toLowerCase()))),[rows,statusFilter,search])
   const monthCells = useMemo(()=>{
     const d=new Date(date+'T12:00:00'), start=new Date(d.getFullYear(),d.getMonth(),1), offset=(start.getDay()+6)%7
@@ -92,14 +161,22 @@ export default function Home() {
   },[date])
 
   if (!session) return (
-    <main className="grid min-h-screen place-items-center bg-slate-100 p-4">
-      <section className="w-full max-w-sm space-y-4 rounded-2xl bg-white p-7 shadow-xl">
-        <div className="h-10 w-10 rounded-xl bg-teal-700 text-center text-2xl leading-10 text-white">S</div>
-        <div><p className="text-xs font-bold uppercase tracking-[.2em] text-teal-700">Operations</p><h1 className="mt-1 text-2xl font-bold">Sales Event Calendar</h1></div>
-        <input className="w-full rounded-lg border border-slate-300 p-3" placeholder="Email" value={email} onChange={e=>setEmail(e.target.value)} />
-        <input className="w-full rounded-lg border border-slate-300 p-3" type="password" placeholder="Password" value={password} onChange={e=>setPassword(e.target.value)} />
-        <button className="w-full rounded-lg bg-teal-700 p-3 font-semibold text-white" onClick={login}>Sign in</button>
-        {msg&&<p className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{msg}</p>}
+    <main className="login-page grid min-h-screen place-items-center p-4">
+      <section className="login-card">
+        <Image src="/yello-hotel-logo.png" alt="Yello! Hotel" width={180} height={180} priority className="login-logo"/>
+        <div className="login-heading">
+          <p className="login-eyebrow">HOTEL EVENT OPERATIONS</p>
+          <h1>Sales Event Calendar</h1>
+          <p className="login-subtitle">Yello! Hotel</p>
+        </div>
+        <div className="login-fields">
+          <label className="sr-only" htmlFor="login-email">Email</label>
+          <input id="login-email" autoComplete="username" aria-label="Email" placeholder="Email" value={email} onChange={e=>setEmail(e.target.value)} />
+          <label className="sr-only" htmlFor="login-password">Password</label>
+          <input id="login-password" autoComplete="current-password" aria-label="Password" type="password" placeholder="Password" value={password} onChange={e=>setPassword(e.target.value)} />
+          <button className="login-submit" onClick={login}>Sign in</button>
+        </div>
+        {msg&&<p className="login-error">{msg}</p>}
       </section>
     </main>)
 
@@ -111,36 +188,54 @@ export default function Home() {
   }
 
   const bookingForm = (
-    <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-      <div className="mb-4 flex items-center justify-between"><div><p className="text-xs font-bold uppercase tracking-wider text-teal-700">{editing?'Edit record':'Create record'}</p><h2 className="text-lg font-bold">{f.kind==='resto'?'Restaurant reservation':'New banquet booking'}</h2></div>
-        <div className="flex rounded-lg bg-slate-100 p-1 text-sm"><button onClick={()=>setF({...f,kind:'banquet',venues:[],event_type:'Meeting'})} className={`rounded-md px-3 py-1.5 ${f.kind==='banquet'?'bg-white shadow':''}`}>Banquet</button><button onClick={()=>setF({...f,kind:'resto',venues:['Amarillo Dining'],event_type:'Restaurant'})} className={`rounded-md px-3 py-1.5 ${f.kind==='resto'?'bg-white shadow':''}`}>Restaurant</button></div>
+    <form className="booking-form card" onSubmit={event=>{event.preventDefault(); void save()}}>
+      <div className="booking-form-header">
+        <div>
+          <p className="booking-eyebrow">{editing?'UPDATE BOOKING':'NEW BOOKING'}</p>
+          <h2>{f.kind==='resto'?'Restaurant reservation':'Banquet booking'}</h2>
+          <p className="booking-intro">Fill in the details below. Fields marked * are required.</p>
+        </div>
+        <div className="booking-type-toggle" aria-label="Booking type">
+          <button type="button" aria-pressed={f.kind==='banquet'} onClick={()=>{setMsg('');setF({...f,kind:'banquet',venues:[],event_type:'Meeting'})}} className={f.kind==='banquet'?'selected':''}>Banquet</button>
+          <button type="button" aria-pressed={f.kind==='resto'} onClick={()=>{setMsg('');setF({...f,kind:'resto',venues:['Amarillo Dining'],event_type:'Restaurant'})}} className={f.kind==='resto'?'selected':''}>Restaurant</button>
+        </div>
       </div>
-      <div className="grid gap-3 md:grid-cols-3">
-        <Field label={f.kind==='resto'?'Guest name':'Company'}><input value={f.company} onChange={e=>setF({...f,company:e.target.value})} placeholder={f.kind==='resto'?'Guest name':'Company name'} /></Field>
+      {profileLoading&&<p className="access-message" role="status">Checking your booking access…</p>}
+      {profileError&&<p className="access-message error" role="alert">{profileError}</p>}
+      {profile&& !canEdit(f.kind)&&<p className="access-message" role="status">
+        Your {profile.role} account cannot create {f.kind==='resto'?'restaurant':'banquet'} bookings. Ask an administrator to update your role.
+      </p>}
+      {msg&&<p className={`booking-message ${msg.toLowerCase().includes('saved')||msg.toLowerCase().includes('updated')?'success':''}`} role="status">{msg}</p>}
+      <div className="booking-fields">
+        <Field label={f.kind==='resto'?'Guest name *':'Company or guest name *'}><input required value={f.company} onChange={e=>setF({...f,company:e.target.value})} placeholder={f.kind==='resto'?'Enter guest name':'Enter company or guest name'} /></Field>
         <Field label="Event name"><input value={f.event_name} onChange={e=>setF({...f,event_name:e.target.value})} placeholder="Optional" /></Field>
-        <Field label="Booking date"><input type="date" value={date} onChange={e=>setDate(e.target.value)} /></Field>
-        {f.kind==='banquet' ? <Field label="Event type"><select value={f.event_type} onChange={e=>setF({...f,event_type:e.target.value})}>{['Meeting','Social','Wedding','Corporate Event','Orientation','Conference','Other'].map(t=><option key={t}>{t}</option>)}</select></Field> : <Field label="Table"><input value={f.table_no} onChange={e=>setF({...f,table_no:e.target.value})} placeholder="Table number" /></Field>}
-        {f.kind==='banquet'&&<Field label="Sales in-charge"><input value={f.sales_in_charge} onChange={e=>setF({...f,sales_in_charge:e.target.value})} /></Field>}
-        <Field label="Pax"><input type="number" min={1} value={f.pax} onChange={e=>setF({...f,pax:+e.target.value})} /></Field>
-        <Field label="Start"><input type="time" value={f.start_time} onChange={e=>setF({...f,start_time:e.target.value})} /></Field>
-        <Field label="End"><input type="time" value={f.end_time} onChange={e=>setF({...f,end_time:e.target.value})} /></Field>
-        {f.kind==='resto'&&<><Field label="Contact"><input value={f.contact} onChange={e=>setF({...f,contact:e.target.value})} /></Field><Field label="Staff"><input value={f.staff} onChange={e=>setF({...f,staff:e.target.value})} /></Field><Field label="Special requests"><input value={f.special_requests} onChange={e=>setF({...f,special_requests:e.target.value})} /></Field></>}
+        <Field label="Booking date *"><input required type="date" value={date} onChange={e=>setDate(e.target.value)} /></Field>
+        <Field label="Booking status *"><select required value={bookingStatus} onChange={e=>setBookingStatus(e.target.value)}>{!bookingStatusOptions.some(option=>option.value===bookingStatus)&&<option value={bookingStatus}>{statusLabel(bookingStatus)} (current)</option>}{bookingStatusOptions.map(option=><option key={option.value} value={option.value}>{option.label}</option>)}</select></Field>
+        {f.kind==='banquet' ? <Field label="Event type *"><select required value={f.event_type} onChange={e=>setF({...f,event_type:e.target.value})}>{['Meeting','Social','Wedding','Corporate Event','Orientation','Conference','Other'].map(t=><option key={t}>{t}</option>)}</select></Field> : <Field label="Table"><input value={f.table_no} onChange={e=>setF({...f,table_no:e.target.value})} placeholder="Optional table number" /></Field>}
+        {f.kind==='banquet'&&<Field label="Sales in-charge"><input value={f.sales_in_charge} onChange={e=>setF({...f,sales_in_charge:e.target.value})} placeholder="Staff member (optional)" /></Field>}
+        <Field label="Number of guests *"><input type="text" inputMode="numeric" pattern="[0-9]*" required value={paxInput} onChange={e=>{if(/^\d*$/.test(e.target.value))setPaxInput(e.target.value)}} onBlur={()=>setPaxInput(value=>value.replace(/^0+(?=\d)/,''))} /></Field>
+        <Field label="Start time *"><input required type="time" value={f.start_time} onChange={e=>setF({...f,start_time:e.target.value})} /></Field>
+        <Field label="End time *"><input required type="time" value={f.end_time} onChange={e=>setF({...f,end_time:e.target.value})} /></Field>
+        {f.kind==='resto'&&<><Field label="Contact number"><input value={f.contact} onChange={e=>setF({...f,contact:e.target.value})} placeholder="Optional" /></Field><Field label="Staff"><input value={f.staff} onChange={e=>setF({...f,staff:e.target.value})} placeholder="Optional" /></Field><Field label="Special requests"><input value={f.special_requests} onChange={e=>setF({...f,special_requests:e.target.value})} placeholder="Optional" /></Field></>}
       </div>
-      {f.kind==='banquet'&&<div className="mt-4"><p className="mb-2 text-sm font-semibold text-slate-700">Venues</p><div className="flex flex-wrap gap-2">{VENUES.filter(v=>v!=='Amarillo Dining').map(v=><label key={v} className={`cursor-pointer rounded-lg border px-3 py-2 text-sm ${f.venues.includes(v)?'border-teal-700 bg-teal-50 text-teal-800':'border-slate-200'}`}><input className="mr-2" type="checkbox" checked={f.venues.includes(v)} onChange={e=>setF({...f,venues:e.target.checked?[...f.venues,v]:f.venues.filter(x=>x!==v)})}/>{v}</label>)}</div></div>}
-      {f.kind==='resto'&&<div className="mt-4 rounded-lg border border-teal-100 bg-teal-50 p-3 text-sm text-teal-900">Restaurant area: Amarillo Dining</div>}
-      {check.blocked.map(w=><p key={w} className="mt-3 rounded-lg bg-red-50 p-3 text-sm text-red-700">⛔ {w}</p>)}
-      {check.warnings.map(w=><p key={w} className="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-800">⚠ {w}</p>)}
-      <div className="mt-4 flex gap-2"><button className="rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-40" disabled={!canEdit(f.kind)} onClick={save}>{editing?'Update booking':'Save tentative'}</button>{editing&&<button className="rounded-lg border px-4 py-2 text-sm" onClick={()=>{setEditing(null);setF(blank)}}>Cancel edit</button>}</div>
-      {msg&&<p className="mt-3 text-sm text-slate-600">{msg}</p>}
-    </section>)
+      {f.kind==='banquet'&&<div className="venue-picker"><p className="venue-picker-title">Choose venue(s) *</p><p className="venue-picker-help">Select every room needed for this event.</p><div className="venue-options">{VENUES.map(v=><label key={v} className={`venue-option ${f.venues.includes(v)?'selected':''}`}><input type="checkbox" checked={f.venues.includes(v)} onChange={e=>setF({...f,venues:e.target.checked?[...f.venues,v]:f.venues.filter(x=>x!==v)})}/><span>{v}</span></label>)}</div></div>}
+      {f.kind==='resto'&&<div className="restaurant-area"><strong>Reserved area</strong><span>Amarillo Dining</span></div>}
+      {check.blocked.map(w=><p key={w} className="booking-message error" role="alert">{w} Please select another time or venue.</p>)}
+      {check.warnings.map(w=><p key={w} className="booking-message warning" role="status">{w}</p>)}
+      <div className="booking-actions">
+        <button type="submit" className="booking-save" disabled={saving}>{saving?'Saving booking…':editing?'Update booking':'Save booking'}</button>
+        {editing&&<button type="button" className="booking-cancel" onClick={()=>{setEditing(null);setF(blank);setPaxInput('1');setBookingStatus('tentative');setMsg('')}}>Cancel edit</button>}
+      </div>
+      <p className="save-hint">After saving, the booking starts as tentative and can be confirmed after review.</p>
+    </form>)
 
   return (
     <main className="app-shell">
       <aside className="sidebar">
-        <div className="brand-mark" aria-label="Sales Event Calendar logo"><span>Yello!</span><span className="brand-spark">✦</span></div>
+        <div className="brand-mark"><Image src="/yello-hotel-logo.png" alt="Yello! Hotel" width={72} height={72} className="brand-image"/></div>
         <p className="sidebar-caption">Events &amp; Venues</p>
         <nav className="sidebar-nav" aria-label="Main navigation">
-          {MENU.map(item=><button key={item.label} onClick={()=>setNav(item.view)} className={`side-nav-item ${nav===item.view?'active':''}`}>{item.label}</button>)}
+          {MENU.map(item=><button key={item.label} onClick={()=>item.view==='New Booking'?startNewBooking():setNav(item.view)} className={`side-nav-item ${nav===item.view?'active':''}`}>{item.label}</button>)}
         </nav>
         <div className="sidebar-footer">
           <span>{profile?.name || profile?.role || 'Staff'}{profile?.role ? `, ${profile.role}` : ''}</span>
@@ -160,13 +255,14 @@ export default function Home() {
         {nav==='Dashboard'&&<AnalyticsDashboard rows={rows} date={date}/>}
         {nav==='Calendar'&&<section className="card"><div className="mb-4 flex items-center justify-between"><h2 className="section-title">Sales calendar</h2><div className="flex rounded-lg bg-slate-100 p-1">{(['Day','Week','Month','Year'] as const).map(v=><button key={v} onClick={()=>setCalendarView(v)} className={`rounded-md px-3 py-1.5 text-sm ${calendarView===v?'bg-white shadow':''}`}>{v}</button>)}</div></div>
           {calendarView==='Month'&&<MonthGrid date={date} cells={monthCells} rows={rows} onDate={setDate}/>} 
-          {calendarView==='Day'&&<div className="space-y-2"><h3 className="font-semibold">{date}</h3><BookingList rows={dayRows} onEdit={edit} onStatus={changeStatus}/></div>}
+          {calendarView==='Day'&&<div className="space-y-2"><h3 className="font-semibold">{date}</h3><BookingList rows={calendarDayRows} onEdit={edit} onStatus={changeStatus}/></div>}
           {calendarView==='Week'&&<WeekView date={date} rows={rows} onDate={setDate}/>} 
           {calendarView==='Year'&&<YearView date={date} rows={rows}/>} 
         </section>}
         {nav==='Venues'&&<section className="card"><h2 className="section-title">Venue availability timelines</h2><VenueTimelines date={date} rows={rows}/></section>}
-        {nav==='Operations'&&<div className="grid gap-4 lg:grid-cols-[1fr_320px]"><section className="card"><h2 className="section-title">Daily operations — {date}</h2><BookingList rows={dayRows} onEdit={edit} onStatus={changeStatus}/></section><aside>{bookingForm}</aside></div>}
-        {(nav==='Bookings'||nav==='New Booking')&&<div className="grid gap-4 xl:grid-cols-[280px_1fr]"><aside>{bookingForm}</aside><section className="card"><div className="mb-4 flex flex-wrap gap-2"><h2 className="mr-auto section-title">Booking management</h2><input className="rounded-lg border px-3 py-2 text-sm" placeholder="Search" value={search} onChange={e=>setSearch(e.target.value)}/><select className="rounded-lg border px-3 py-2 text-sm" value={statusFilter} onChange={e=>setStatusFilter(e.target.value)}><option value="all">All statuses</option>{statuses.map(s=><option key={s}>{s}</option>)}</select></div><BookingTable rows={filteredRows} onEdit={edit} onStatus={changeStatus}/></section></div>}
+        {nav==='Operations'&&<section className="card"><div className="daily-operations-header"><div><h2 className="section-title">Daily operations — {date}</h2><p className="text-sm text-slate-500">Review today's bookings or create a new one.</p></div><button className="booking-save" onClick={startNewBooking}>Create booking</button></div><BookingList rows={dayRows} onEdit={edit} onStatus={changeStatus}/></section>}
+        {nav==='New Booking'&&<div className="new-booking-page">{bookingForm}</div>}
+        {nav==='Bookings'&&<div className="booking-management-page">{editing&&bookingForm}<section className="card"><div className="booking-list-header"><div><h2 className="section-title">Booking management</h2><p className="text-sm text-slate-500">Find, review, and update existing bookings.</p></div><div className="booking-list-controls"><input className="rounded-lg border px-3 py-2 text-sm" placeholder="Search bookings" aria-label="Search bookings" value={search} onChange={e=>setSearch(e.target.value)}/><select aria-label="Filter by status" className="rounded-lg border px-3 py-2 text-sm" value={statusFilter} onChange={e=>setStatusFilter(e.target.value)}><option value="all">All statuses</option>{statuses.map(s=><option key={s}>{s}</option>)}</select><button className="booking-save" onClick={startNewBooking}>+ New booking</button></div></div><BookingTable rows={filteredRows} onEdit={edit} onStatus={changeStatus}/></section></div>}
         {nav==='Reports'&&<section className="card"><div className="mb-5 flex items-center"><div><h2 className="section-title">Reports</h2><p className="text-sm text-slate-500">Export the current filtered booking set.</p></div><button onClick={exportExcel} className="ml-auto rounded-lg bg-emerald-700 px-4 py-2.5 text-sm font-semibold text-white">Export Excel (.xlsx)</button></div><div className="grid gap-3 sm:grid-cols-3"><ReportCard title="Revenue pipeline" value={`${rows.filter(r=>r.status==='confirmed').reduce((n,r)=>n+r.pax,0)} pax`} note="Confirmed guest count"/><ReportCard title="Tentative" value={rows.filter(r=>r.status==='tentative').length} note="Awaiting confirmation"/><ReportCard title="This month" value={rows.filter(r=>r.event_date.startsWith(today().slice(0,7))).length} note="All booking records"/></div><div className="mt-5"><BookingTable rows={filteredRows} onEdit={edit} onStatus={changeStatus}/></div></section>}
         {nav==='Activity'&&<section className="card"><h2 className="section-title">Activity log</h2><div className="divide-y">{activity.map(a=><div key={a.id} className="py-3 text-sm"><span className="mr-2 rounded bg-slate-100 px-2 py-1 font-bold uppercase text-slate-600">{a.action}</span><span>Booking {a.booking_id?.slice(0,8)}</span><span className="float-right text-slate-500">{new Date(a.at).toLocaleString()}</span></div>)}</div></section>}
         {nav==='Settings'&&<Settings profile={profile} profiles={profiles} onRefresh={loadProfile}/>} 
@@ -238,9 +334,9 @@ function Stats({rows}:{rows:Row[]}){const live=rows.filter(r=>!['cancelled','com
 function Stat({title,value,color}:{title:string;value:number;color:string}){return <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm"><p className="text-sm text-slate-500">{title}</p><p className={`mt-1 text-3xl font-bold ${color}`}>{value}</p></div>}
 function ReportCard({title,value,note}:{title:string;value:string|number;note:string}){return <div className="rounded-xl border border-slate-200 p-4"><p className="text-sm text-slate-500">{title}</p><p className="mt-2 text-2xl font-bold">{value}</p><p className="mt-1 text-xs text-slate-400">{note}</p></div>}
 
-function MonthGrid({date,cells,rows,onDate}:{date:string,cells:(number|null)[],rows:Row[],onDate:(d:string)=>void}){const d=new Date(date+'T12:00:00');return <div><div className="mb-2 grid grid-cols-7 text-center text-xs font-bold uppercase text-slate-400">{['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(x=><span key={x}>{x}</span>)}</div><div className="grid grid-cols-7 overflow-hidden rounded-lg border border-slate-200">{cells.map((day,i)=>{const ds=day?`${date.slice(0,7)}-${String(day).padStart(2,'0')}`:'';const rs=rows.filter(r=>r.event_date===ds&&!['cancelled'].includes(r.status));return <button key={i} onClick={()=>day&&onDate(ds)} className="min-h-24 border-b border-r border-slate-100 p-1.5 text-left align-top hover:bg-slate-50"><span className="text-xs font-semibold text-slate-500">{day||''}</span>{rs.slice(0,3).map(r=><div key={r.id} className={`mt-1 truncate rounded px-1 py-0.5 text-[10px] ${r.status==='confirmed'?'bg-emerald-100 text-emerald-800':r.status==='tentative'?'bg-amber-100 text-amber-800':'bg-slate-100'}`}>{fmtTime(r.start_time)} {r.company}</div>)}</button>})}</div></div>}
-function WeekView({date,rows,onDate}:{date:string,rows:Row[],onDate:(d:string)=>void}){const d=new Date(date+'T12:00:00'), monday=new Date(d);monday.setDate(d.getDate()-((d.getDay()+6)%7));return <div className="grid grid-cols-7 gap-2">{Array.from({length:7},(_,i)=>{const x=new Date(monday);x.setDate(monday.getDate()+i);const ds=x.toISOString().slice(0,10),rs=rows.filter(r=>r.event_date===ds&&!['cancelled'].includes(r.status));return <button key={ds} onClick={()=>onDate(ds)} className="min-h-64 rounded-lg border p-2 text-left"><p className="mb-2 text-xs font-bold text-slate-500">{x.toLocaleDateString(undefined,{weekday:'short'})} {x.getDate()}</p>{rs.map(r=><div key={r.id} className="mb-2 rounded bg-teal-50 p-2 text-xs"><b>{fmtTime(r.start_time)}</b><br/> {r.company}</div>)}</button>})}</div>}
-function YearView({date,rows}:{date:string,rows:Row[]}){const y=+date.slice(0,4);return <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">{Array.from({length:12},(_,m)=>{const n=rows.filter(r=>r.event_date.startsWith(`${y}-${String(m+1).padStart(2,'0')}`)&&r.status!=='cancelled').length;return <div key={m} className="rounded-xl border p-4"><p className="font-semibold">{new Date(y,m).toLocaleDateString(undefined,{month:'long'})}</p><p className="mt-2 text-2xl font-bold text-teal-700">{n}</p><p className="text-xs text-slate-500">active bookings</p></div>})}</div>}
+function MonthGrid({date,cells,rows,onDate}:{date:string,cells:(number|null)[],rows:Row[],onDate:(d:string)=>void}){return <div><div className="mb-2 grid grid-cols-7 text-center text-xs font-bold uppercase text-slate-400">{['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(x=><span key={x}>{x}</span>)}</div><div className="grid grid-cols-7 overflow-hidden rounded-lg border border-slate-200">{cells.map((day,i)=>{const ds=day?`${date.slice(0,7)}-${String(day).padStart(2,'0')}`:'';const rs=rows.filter(r=>r.event_date===ds);return <button key={i} onClick={()=>day&&onDate(ds)} className="min-h-24 border-b border-r border-slate-100 p-1.5 text-left align-top hover:bg-slate-50"><span className="text-xs font-semibold text-slate-500">{day||''}</span>{rs.slice(0,3).map(r=><div key={r.id} title={`${r.status==='cancelled'?'Canceled':'Event'}: ${r.company}`} className={`mt-1 truncate rounded px-1 py-0.5 text-[10px] ${r.status==='cancelled'?'bg-red-100 text-red-800':r.status==='confirmed'?'bg-emerald-100 text-emerald-800':r.status==='tentative'?'bg-amber-100 text-amber-800':'bg-slate-100'}`}>{fmtTime(r.start_time)} {r.company}</div>)}</button>})}</div></div>}
+function WeekView({date,rows,onDate}:{date:string,rows:Row[],onDate:(d:string)=>void}){const d=new Date(date+'T12:00:00'), monday=new Date(d);monday.setDate(d.getDate()-((d.getDay()+6)%7));return <div className="grid grid-cols-7 gap-2">{Array.from({length:7},(_,i)=>{const x=new Date(monday);x.setDate(monday.getDate()+i);const ds=x.toISOString().slice(0,10),rs=rows.filter(r=>r.event_date===ds);return <button key={ds} onClick={()=>onDate(ds)} className="min-h-64 rounded-lg border p-2 text-left"><p className="mb-2 text-xs font-bold text-slate-500">{x.toLocaleDateString(undefined,{weekday:'short'})} {x.getDate()}</p>{rs.map(r=><div key={r.id} title={`${r.status==='cancelled'?'Canceled':'Event'}: ${r.company}`} className={`mb-2 rounded p-2 text-xs ${r.status==='cancelled'?'bg-red-100 text-red-800':r.status==='confirmed'?'bg-emerald-100 text-emerald-800':r.status==='tentative'?'bg-amber-100 text-amber-800':'bg-slate-100'}`}><b>{fmtTime(r.start_time)}</b><br/> {r.company}</div>)}</button>})}</div>}
+function YearView({date,rows}:{date:string,rows:Row[]}){const y=+date.slice(0,4);return <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">{Array.from({length:12},(_,m)=>{const n=rows.filter(r=>r.event_date.startsWith(`${y}-${String(m+1).padStart(2,'0')}`)).length;return <div key={m} className="rounded-xl border p-4"><p className="font-semibold">{new Date(y,m).toLocaleDateString(undefined,{month:'long'})}</p><p className="mt-2 text-2xl font-bold text-teal-700">{n}</p><p className="text-xs text-slate-500">calendar events</p></div>})}</div>}
 
 function VenueTimelines({date,rows}:{date:string,rows:Row[]}){return <div className="space-y-4">{VENUES.map(v=>{const rs=rows.filter(r=>r.event_date===date&&r.status!=='cancelled'&&r.venues.includes(v)).sort((a,b)=>a.start_time.localeCompare(b.start_time));return <div key={v} className="grid gap-2 md:grid-cols-[150px_1fr]"><b className="text-sm">{v}</b><div className="relative h-12 overflow-hidden rounded-lg bg-slate-100"><div className="absolute inset-y-0 left-0 w-px bg-slate-300"/><div className="absolute inset-y-0 right-0 w-px bg-slate-300"/><div className="absolute inset-x-0 top-1/2 border-t border-dashed border-slate-300"/> {rs.map(r=>{const sm=toMins(r.start_time),em=toMins(r.end_time),l=((sm-480)/720)*100,w=((em-sm)/720)*100;return <div key={r.id} title={`${r.company} ${fmtTime(r.start_time)}-${fmtTime(r.end_time)}`} className="absolute top-2 h-8 rounded-md bg-teal-600 px-1 text-[10px] leading-8 text-white" style={{left:`${Math.max(0,l)}%`,width:`${Math.min(100-l,Math.max(w,3))}%`}}>{r.company}</div>})}</div></div>})}</div>}
 const toMins=(t:string)=>+t.slice(0,2)*60+ +t.slice(3,5)
